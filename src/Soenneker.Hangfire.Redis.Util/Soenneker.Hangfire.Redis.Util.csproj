@@ -46,6 +46,6 @@
     </ItemGroup>
 
     <ItemGroup>
-        <PackageReference Include="Soenneker.Redis.Util.Server" Version="11.0.3243" />
+        <PackageReference Include="Soenneker.Redis.Util.Server" Version="11.0.3244" />
     </ItemGroup>
 </Project>
