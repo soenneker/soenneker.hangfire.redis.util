@@ -39,14 +39,14 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         ArgumentOutOfRangeException.ThrowIfLessThan(batchSize, 1);
 
         var preservedSet = new HashSet<string>(StringComparer.Ordinal);
+        List<string>? compositeIds = null;
         foreach (string id in preservedJobIds)
         {
-            if (!string.IsNullOrWhiteSpace(id))
-                preservedSet.Add(id);
+            if (!string.IsNullOrWhiteSpace(id) && preservedSet.Add(id) && id.Contains(':'))
+                (compositeIds ??= []).Add(id);
         }
 
-        string[] preserved = new string[preservedSet.Count];
-        preservedSet.CopyTo(preserved);
+        RedisValue[] preserved = ToRedisValues(preservedSet);
         ConnectionMultiplexer connection = await _redisClient.Get(cancellationToken).NoSync();
         IDatabase database = connection.GetDatabase();
 
@@ -57,11 +57,11 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
 
         string jobKeyPrefix = $"{prefix}job:";
         long deletedKeys = await _redisServerUtil.RemoveByScan(jobKeyPrefix,
-            key => !IsPreservedKey(key.ToString(), jobKeyPrefix.Length, preserved), batchSize, cancellationToken).NoSync();
+            key => preservedSet.Count == 0 || !IsPreservedKey(key.ToString(), jobKeyPrefix.Length, preservedSet, compositeIds), batchSize, cancellationToken).NoSync();
 
         string consoleKeyPrefix = $"{prefix}console:";
         deletedKeys += await _redisServerUtil.RemoveByScan(consoleKeyPrefix,
-            key => !IsPreservedKey(key.ToString(), consoleKeyPrefix.Length, preserved), batchSize, cancellationToken).NoSync();
+            key => preservedSet.Count == 0 || !IsPreservedKey(key.ToString(), consoleKeyPrefix.Length, preservedSet, compositeIds), batchSize, cancellationToken).NoSync();
 
         _logger.LogInformation("Deleted {DeletedKeyCount} Hangfire job keys and removed {RemovedIndexEntryCount} queue/state entries with prefix {Prefix}",
             deletedKeys, removedIndexEntries, prefix);
@@ -69,10 +69,9 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         return deletedKeys;
     }
 
-    private static async Task<long> FilterJobIndexes(IDatabase database, string prefix, IReadOnlyCollection<string> preservedJobIds,
+    private static async Task<long> FilterJobIndexes(IDatabase database, string prefix, RedisValue[] exactCandidates,
         CancellationToken cancellationToken)
     {
-        RedisValue[] exactCandidates = ToRedisValues(preservedJobIds);
         RedisValue[] queues = await database.SetMembersAsync($"{prefix}queues").WaitAsync(cancellationToken).NoSync();
         RedisValue[] scheduleCandidates = BuildScheduleCandidates(exactCandidates, queues);
 
@@ -87,10 +86,9 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
                await awaiting.NoSync() + await schedule.NoSync();
     }
 
-    private async Task<long> FilterQueues(IDatabase database, string prefix, IReadOnlyCollection<string> preservedJobIds,
+    private async Task<long> FilterQueues(IDatabase database, string prefix, RedisValue[] candidates,
         CancellationToken cancellationToken)
     {
-        RedisValue[] candidates = ToRedisValues(preservedJobIds);
         IAsyncEnumerable<RedisKey>? keys = await _redisServerUtil.GetKeysByPrefix($"{prefix}queue:", cancellationToken).NoSync();
         if (keys is null)
             return 0;
@@ -204,11 +202,22 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         return result;
     }
 
-    private static bool IsPreservedKey(string key, int prefixLength, IReadOnlyCollection<string> preservedJobIds)
+    private static bool IsPreservedKey(string key, int prefixLength, HashSet<string> preservedJobIds, List<string>? compositeIds)
     {
         ReadOnlySpan<char> suffix = key.AsSpan(prefixLength);
 
-        foreach (string jobId in preservedJobIds)
+        var lookup = preservedJobIds.GetAlternateLookup<ReadOnlySpan<char>>();
+        foreach (Range segment in suffix.Split(':'))
+        {
+            if (lookup.Contains(suffix[segment]))
+                return true;
+        }
+
+        // A job ID containing a colon can span multiple complete key segments.
+        if (compositeIds is null)
+            return false;
+
+        foreach (string jobId in compositeIds)
         {
             ReadOnlySpan<char> id = jobId.AsSpan();
             var searchFrom = 0;
