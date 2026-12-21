@@ -22,6 +22,31 @@ public sealed class HangfireRedisUtilTests : HostedUnitTest
     }
 
     [Test]
+    public async ValueTask Deleting_all_jobs_clears_queue_and_schedule_but_keeps_queue_metadata(CancellationToken cancellationToken)
+    {
+        string prefix = $"{{hangfire-util-test-{Guid.NewGuid():N}}}:";
+        ConnectionMultiplexer connection = await _redisClient.Get(cancellationToken);
+        IDatabase database = connection.GetDatabase();
+        RedisKey[] keys = [$"{prefix}queues", $"{prefix}schedule", $"{prefix}queue:default", $"{prefix}job:42"];
+        try
+        {
+            await database.SetAddAsync(keys[0], "default");
+            await database.SortedSetAddAsync(keys[1], "default:42", 1);
+            await database.ListRightPushAsync(keys[2], "42");
+            await database.HashSetAsync(keys[3], "State", "Enqueued");
+
+            await _util.DeleteAllHangfireKeysSafe(prefix, cancellationToken);
+
+            (await database.SetContainsAsync(keys[0], "default")).Should().BeTrue();
+            (await database.KeyExistsAsync(keys[1..])).Should().Be(0);
+        }
+        finally
+        {
+            await database.KeyDeleteAsync(keys);
+        }
+    }
+
+    [Test]
     public async ValueTask DeleteAllJobsExcept_should_preserve_selected_job_and_metadata(CancellationToken cancellationToken)
     {
         const string preservedJobId = "preserved";

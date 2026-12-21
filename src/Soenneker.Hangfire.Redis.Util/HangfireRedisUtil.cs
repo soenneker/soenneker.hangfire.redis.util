@@ -15,6 +15,11 @@ namespace Soenneker.Hangfire.Redis.Util;
 /// <inheritdoc cref="IHangfireRedisUtil" />
 public sealed class HangfireRedisUtil : IHangfireRedisUtil
 {
+    private static readonly Action<ILogger, string, int, Exception?> _logDeleting =
+        LoggerMessage.Define<string, int>(LogLevel.Information, default, "Deleting Hangfire jobs with prefix {Prefix}, preserving {PreservedCount} jobs");
+    private static readonly Action<ILogger, long, long, string, Exception?> _logDeleted =
+        LoggerMessage.Define<long, long, string>(LogLevel.Information, default, "Deleted {DeletedKeyCount} Hangfire job keys and removed {RemovedIndexEntryCount} queue/state entries with prefix {Prefix}");
+
     private readonly IRedisServerUtil _redisServerUtil;
     private readonly IRedisClient _redisClient;
     private readonly ILogger<HangfireRedisUtil> _logger;
@@ -50,7 +55,7 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         ConnectionMultiplexer connection = await _redisClient.Get(cancellationToken).NoSync();
         IDatabase database = connection.GetDatabase();
 
-        _logger.LogInformation("Deleting Hangfire jobs with prefix {Prefix}, preserving {PreservedCount} jobs", prefix, preserved.Length);
+        _logDeleting(_logger, prefix, preserved.Length, null);
 
         long removedIndexEntries = await FilterJobIndexes(database, prefix, preserved, cancellationToken).NoSync();
         removedIndexEntries += await FilterQueues(database, prefix, preserved, cancellationToken).NoSync();
@@ -63,8 +68,7 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         deletedKeys += await _redisServerUtil.RemoveByScan(consoleKeyPrefix,
             key => preservedSet.Count == 0 || !IsPreservedKey(key.ToString(), consoleKeyPrefix.Length, preservedSet, compositeIds), batchSize, cancellationToken).NoSync();
 
-        _logger.LogInformation("Deleted {DeletedKeyCount} Hangfire job keys and removed {RemovedIndexEntryCount} queue/state entries with prefix {Prefix}",
-            deletedKeys, removedIndexEntries, prefix);
+        _logDeleted(_logger, deletedKeys, removedIndexEntries, prefix, null);
 
         return deletedKeys;
     }
@@ -72,7 +76,7 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
     private static async Task<long> FilterJobIndexes(IDatabase database, string prefix, RedisValue[] exactCandidates,
         CancellationToken cancellationToken)
     {
-        RedisValue[] queues = await database.SetMembersAsync($"{prefix}queues").WaitAsync(cancellationToken).NoSync();
+        RedisValue[] queues = exactCandidates.Length == 0 ? [] : await database.SetMembersAsync($"{prefix}queues").WaitAsync(cancellationToken).NoSync();
         RedisValue[] scheduleCandidates = BuildScheduleCandidates(exactCandidates, queues);
 
         Task<long> succeeded = FilterList(database, $"{prefix}succeeded", exactCandidates, cancellationToken);
@@ -173,8 +177,11 @@ public sealed class HangfireRedisUtil : IHangfireRedisUtil
         return count - retained.Count;
     }
 
-    private static RedisValue[] ToRedisValues(IReadOnlyCollection<string> values)
+    private static RedisValue[] ToRedisValues(HashSet<string> values)
     {
+        if (values.Count == 0)
+            return [];
+
         var result = new RedisValue[values.Count];
         var index = 0;
         foreach (string value in values)
